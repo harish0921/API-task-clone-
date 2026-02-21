@@ -11,11 +11,12 @@ app.use(cors());
 // 🔥 Serve frontend files
 app.use(express.static(path.join(__dirname, "public")));
 
-const PORT = 4000;
+const PORT = process.env.PORT || 4000;
 const SECRET = "gov-secret-key";
 
-// 🔹 Base URL of course website
-const COURSE_SITE_BASE = "http://127.0.0.1:5501/couressit";
+// Optional external course host (e.g. GitHub Pages). If not provided,
+// this service will use local pages under /public/course-pages.
+const COURSE_SITE_BASE = process.env.COURSE_SITE_BASE || "";
 
 // Short-lived one-time tickets used to open the course site.
 const courseTickets = new Map();
@@ -111,9 +112,9 @@ app.post("/course-access", (req, res) => {
       expiresAt: Date.now() + 30 * 1000
     });
 
-    res.json({
-      launchUrl: `http://localhost:${PORT}/launch-course?ticket=${encodeURIComponent(ticket)}`
-    });
+    const launchUrl = `${req.protocol}://${req.get("host")}/launch-course?ticket=${encodeURIComponent(ticket)}`;
+
+    res.json({ launchUrl });
 
   } catch (error) {
 
@@ -136,22 +137,25 @@ app.get("/launch-course", (req, res) => {
 
   const record = courseTickets.get(ticket);
 
-  if (!record) {
-    return res.status(403).send("Access denied");
+  // If this app runs with ephemeral instances (for example serverless),
+  // the in-memory ticket map may not contain records created in a previous request.
+  // We still validate the signed JWT ticket so users can launch courses reliably.
+  if (record) {
+
+    if (record.used || Date.now() > record.expiresAt) {
+
+      courseTickets.delete(ticket);
+
+      return res.status(403).send("This link is expired or already used");
+    }
+
+    record.used = true;
+
+    setTimeout(() => {
+      courseTickets.delete(ticket);
+    }, 60 * 1000);
+
   }
-
-  if (record.used || Date.now() > record.expiresAt) {
-
-    courseTickets.delete(ticket);
-
-    return res.status(403).send("This link is expired or already used");
-  }
-
-  record.used = true;
-
-  setTimeout(() => {
-    courseTickets.delete(ticket);
-  }, 60 * 1000);
 
 
   /* =========================
@@ -159,7 +163,13 @@ app.get("/launch-course", (req, res) => {
   ========================= */
 
   // Decode ticket
-  const decoded = jwt.verify(ticket, SECRET);
+  let decoded;
+
+  try {
+    decoded = jwt.verify(ticket, SECRET);
+  } catch (_error) {
+    return res.status(403).send("Access denied");
+  }
 
   const courseName = decoded.courseName;
 
@@ -180,8 +190,9 @@ app.get("/launch-course", (req, res) => {
   // Select page
   const courseFile = coursePages[courseName] || "index.html";
 
-  // Build final URL
-  const courseUrl = `${COURSE_SITE_BASE}/${courseFile}`;
+  const localCourseBase = `${req.protocol}://${req.get("host")}/course-pages/`;
+  const courseBase = COURSE_SITE_BASE || localCourseBase;
+  const courseUrl = new URL(courseFile, `${courseBase.replace(/\/+$/, "")}/`).toString();
 
   const safeCourseUrl = courseUrl.replace(/"/g, "&quot;");
 
@@ -226,6 +237,9 @@ app.get("/launch-course", (req, res) => {
 
 });
 
+app.get("/favicon.ico", (_req, res) => {
+  res.status(204).end();
+});
 
 /* =========================
    DEFAULT ROUTE
@@ -238,12 +252,6 @@ app.get("/", (req, res) => {
 
 });
 
-
-/* =========================
-   START SERVER
-========================= */
 app.listen(PORT, () => {
-
-  console.log(`Government site running on http://localhost:${PORT}`);
-
+  console.log(`Server running on http://localhost:${PORT}`);
 });
